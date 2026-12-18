@@ -5,6 +5,7 @@
  */
 
 import { Command } from 'commander';
+import { readDMEnv } from './dm-env.js';
 import { DatabaseMCPServer } from './mcp-server.js';
 import type { DbConfig, PermissionType, PermissionMode } from '../types/adapter.js';
 import { createAdapter, normalizeDbType } from '../utils/adapter-factory.js';
@@ -21,6 +22,7 @@ export async function startMcpServer(): Promise<void> {
     .description('MCP 数据库万能连接器 - 让 Claude Desktop 直接连接你的数据库')
     .version('1.0.0')
     .option('--type <type>', '数据库类型 (mysql|postgres|redis|oracle|dm|sqlserver|mssql|mongodb|sqlite|kingbase|gaussdb|opengauss|oceanbase|tidb|clickhouse|polardb|vastbase|highgo|goldendb)。不指定则以无连接模式启动，可在对话中通过 connect_database 动态连接。')
+    .option('--dm-env', '从 DAMENG_* 环境变量加载固定达梦连接，默认只读')
     .option('--host <host>', '数据库主机地址')
     .option('--port <port>', '数据库端口', parseInt)
     .option('--user <user>', '用户名')
@@ -70,10 +72,13 @@ export async function startMcpServer(): Promise<void> {
           process.stdin.on('close', () => gracefulShutdown('stdin-close'));
         }
 
-        if (options.type) {
+        if (options.dmEnv && options.type && options.type !== 'dm') {
+          throw new Error('--dm-env 仅适用于达梦数据库');
+        }
+        if (options.dmEnv || options.type) {
           // === 有初始配置：和原来完全一样的逻辑 ===
           // Normalize database type
-          const dbType = normalizeDbType(options.type);
+          const dbType = options.dmEnv ? 'dm' : normalizeDbType(options.type);
 
           // Parse permissions from command line
           const parsedPermissions = options.permissions
@@ -81,7 +86,7 @@ export async function startMcpServer(): Promise<void> {
             : undefined;
 
           // Build configuration
-          const config: DbConfig = {
+          const config: DbConfig = options.dmEnv ? readDMEnv(process.env, options.permissionMode) : {
             type: dbType as any,
             host: options.host,
             port: options.port,

@@ -45,7 +45,7 @@ async function loadDMDB() {
 
 export function buildDMConnectionConfig(config: {
   host: string;
-  port: number;
+  port?: number;
   user?: string;
   password?: string;
   database?: string;
@@ -54,11 +54,11 @@ export function buildDMConnectionConfig(config: {
     connectString: `${config.host}:${config.port || 5236}`,
     user: config.user,
     password: config.password,
-    // DM 的 schema 与用户名命名空间一致，优先使用 database 作为 schema
+    // 登录用户与业务模式可能不同，连接和重连均显式传递模式。
     schema: config.database,
-    // 禁用消息加密以避免 OpenSSL 3.0 兼容性问题
+    // 请求加密登录凭据。全程通信加密另由服务端协商。
     cipherPath: '',
-    loginEncrypt: false,
+    loginEncrypt: true,
   };
 }
 

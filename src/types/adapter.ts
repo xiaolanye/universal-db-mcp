@@ -187,6 +187,8 @@ export interface DbConfig {
   permissions?: PermissionType[];
   /** Oracle Instant Client 路径（启用 Thick 模式以支持 11g） */
   oracleClientPath?: string;
+  /** 固定当前 MCP 连接，禁用动态连接和断开工具 */
+  fixedConnection?: boolean;
 }
 
 /**

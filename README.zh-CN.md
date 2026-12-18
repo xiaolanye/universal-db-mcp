@@ -181,6 +181,18 @@ POST http://localhost:3000/mcp
 | 瀚高 HighGo | `highgo` | 5866 | 国产 |
 | 中兴 GoldenDB | `goldendb` | 3306 | 国产 |
 
+### 达梦固定连接（stdio）
+
+构建后使用 `node dist/index.js --dm-env` 启动。各客户端通过环境变量分别提供
+`DAMENG_HOST`、`DAMENG_PORT`、`DAMENG_USER`、`DAMENG_PASSWORD` 和 `DAMENG_SCHEMA`。
+每个进程绑定一个连接，禁用动态连接和断开工具。登录用户与业务模式可以不同。
+
+默认只读。写入需要同时设置 `DAMENG_READ_ONLY=false` 和
+`--permission-mode readwrite` 或 `--permission-mode full`。正式环境建议使用数据库只读账号。
+达梦驱动请求登录凭据加密。SQL 和结果集的全程传输加密需另行配置。
+
+常规 `--type dm` 模式下，`--database` 指定业务模式，端口默认 5236。
+
 ## 🏗️ 架构
 
 ```

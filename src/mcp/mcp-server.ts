@@ -48,6 +48,9 @@ export class DatabaseMCPServer {
    * 设置 MCP 协议处理器
    */
   private setupHandlers(): void {
+    const isDisabled = (name: string) => this.config?.fixedConnection &&
+      (name === 'connect_database' || name === 'disconnect_database');
+
     // 列出可用工具
     this.server.setRequestHandler(ListToolsRequestSchema, async () => {
       return {
@@ -210,7 +213,7 @@ export class DatabaseMCPServer {
               properties: {},
             },
           },
-        ],
+        ].filter(tool => !isDisabled(tool.name)),
       };
     });
 
@@ -219,6 +222,7 @@ export class DatabaseMCPServer {
       const { name, arguments: args } = request.params;
 
       try {
+        if (isDisabled(name)) throw new Error('固定连接模式不允许切换或断开数据库');
         // 连接管理类 tool 不需要检查数据库连接
         switch (name) {
           case 'connect_database': {

@@ -4,18 +4,18 @@ import { buildDMConnectionConfig } from '../../src/adapters/dm';
 describe('DMAdapter connection config', () => {
   it('should prefer connectString over host/port object fields', () => {
     const config = buildDMConnectionConfig({
-      host: '192.168.99.172',
+      host: '192.0.2.1',
       port: 5236,
-      user: 'SYSDBA',
-      password: 'SYSDBA001',
-      database: 'CASE_COMMAND_GZ',
+      user: 'example-user',
+      password: 'example-password',
+      database: 'EXAMPLE_SCHEMA',
     });
 
-    expect(config.connectString).toBe('192.168.99.172:5236');
-    expect(config.user).toBe('SYSDBA');
-    expect(config.password).toBe('SYSDBA001');
-    expect(config.schema).toBe('CASE_COMMAND_GZ');
-    expect(config.loginEncrypt).toBe(false);
+    expect(config.connectString).toBe('192.0.2.1:5236');
+    expect(config.user).toBe('example-user');
+    expect(config.password).toBe('example-password');
+    expect(config.schema).toBe('EXAMPLE_SCHEMA');
+    expect(config.loginEncrypt).toBe(true);
     expect(config.cipherPath).toBe('');
     expect(config.host).toBeUndefined();
     expect(config.port).toBeUndefined();
@@ -24,7 +24,6 @@ describe('DMAdapter connection config', () => {
   it('should use default DM port when port is not provided', () => {
     const config = buildDMConnectionConfig({
       host: 'db.example.com',
-      port: undefined as unknown as number,
       user: 'u',
       password: 'p',
     });
