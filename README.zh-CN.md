@@ -181,6 +181,28 @@ POST http://localhost:3000/mcp
 | 瀚高 HighGo | `highgo` | 5866 | 国产 |
 | 中兴 GoldenDB | `goldendb` | 3306 | 国产 |
 
+### 只查看表名
+
+调用 MCP 工具 `list_tables`（参数 `{}`），返回 `{"tables":["orders","history.orders"]}`。
+HTTP 的 `GET /api/tables` 复用同一查询。MySQL、人大金仓、Oracle 和达梦直接读取可见对象名称，
+其余适配器从完整结构提取。名称沿用各适配器的模式前缀和大小写规则，可能包含视图。
+表名按连接缓存，默认 5 分钟。传入 `{"forceRefresh":true}` 可清除旧缓存并重新列出表名。
+
+### 按需获取结构
+
+MySQL、人大金仓、Oracle 和达梦的 MCP 工具 `get_schema` 默认返回摘要。
+依赖旧版列、索引、关系等字段的调用方，请传入 `{"detail":"full"}`。
+HTTP 完整结构接口和其他适配器的默认行为保持不变。
+
+| 用途 | 工具 | 参数 |
+| --- | --- | --- |
+| 表名摘要 | `get_schema` | `{}`，响应含 `tableCount`、`tables[].name` |
+| 单表结构 | `get_table_info` | `{"tableName":"orders"}` 或 `{"tableName":"history.orders"}` |
+| 全库结构 | `get_schema` | `{"detail":"full"}` |
+
+单表元数据直接按表名查询，已缓存完整结构时优先复用。单表缓存最多保留 128 个条目，沿用结构缓存有效期。
+修改表结构后，用 `clear_cache` 或 `forceRefresh: true` 刷新。指定模式时不会回退到其他模式的同名表。
+
 ### 达梦固定连接（stdio）
 
 构建后使用 `node dist/index.js --dm-env` 启动。各客户端通过环境变量分别提供

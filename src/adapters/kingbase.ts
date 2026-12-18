@@ -10,6 +10,7 @@
 import pg from 'pg';
 import type {
   DbAdapter,
+  TableTarget,
   QueryResult,
   SchemaInfo,
   TableInfo,
@@ -134,16 +135,37 @@ export class KingbaseAdapter implements DbAdapter {
     }
   }
 
+  async listTables(): Promise<string[]> {
+    const { rows } = await this.executeQuery(`
+      SELECT table_schema, table_name
+      FROM information_schema.tables
+      WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+        AND table_type = 'BASE TABLE'
+      ORDER BY table_schema, table_name
+    `);
+    return rows.map(row => this.makeTableKey(String(row.table_schema), String(row.table_name)));
+  }
+
   /**
    * 获取数据库结构信息（批量查询优化版本）
    */
   async getSchema(): Promise<SchemaInfo> {
+    return this.loadMetadata();
+  }
+
+  async getTableMetadata(target: TableTarget): Promise<TableInfo[]> {
+    // 先按目录原值精确匹配，只有未命中时才对名称做大小写转换。
+    const { tables } = await this.loadMetadata(target);
+    return tables.length ? tables : (await this.loadMetadata(target, true)).tables;
+  }
+
+  private async loadMetadata(target?: TableTarget, relaxed = false): Promise<SchemaInfo> {
     if (!this.pool) {
       throw new Error('数据库未连接');
     }
 
     try {
-      return await this.withRetry(() => this._getSchemaImpl());
+      return await this.withRetry(() => this._getSchemaImpl(target, relaxed));
     } catch (error) {
       throw new Error(
         `获取数据库结构失败: ${error instanceof Error ? error.message : String(error)}`
@@ -154,7 +176,7 @@ export class KingbaseAdapter implements DbAdapter {
   /**
    * getSchema 内部实现
    */
-  private async _getSchemaImpl(): Promise<SchemaInfo> {
+  private async _getSchemaImpl(target?: TableTarget, relaxed = false): Promise<SchemaInfo> {
     // 获取数据库版本
     const versionResult = await this.pool!.query('SELECT version()');
     const version = versionResult.rows[0]?.version || 'unknown';
@@ -162,6 +184,13 @@ export class KingbaseAdapter implements DbAdapter {
     // 获取当前数据库名
     const dbResult = await this.pool!.query('SELECT current_database()');
     const databaseName = dbResult.rows[0]?.current_database || this.config.database || 'unknown';
+
+    const values = target ? [target.name] : [];
+    if (target?.schema) values.push(target.schema);
+    const match = (column: string, bind: string) => relaxed
+      ? ` AND LOWER(${column}) = LOWER(${bind})` : ` AND ${column} = ${bind}`;
+    const filter = (name: string, schema: string) => target
+      ? match(name, '$1') + (target.schema ? match(schema, '$2') : '') : '';
 
     // 批量获取所有表的列信息（支持多 schema）
     const allColumnsResult = await this.pool!.query(`
@@ -181,8 +210,12 @@ export class KingbaseAdapter implements DbAdapter {
         ON c.table_schema = t.table_schema AND c.table_name = t.table_name
       WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
         AND t.table_type = 'BASE TABLE'
+      ${filter('c.table_name', 'c.table_schema')}
       ORDER BY c.table_schema, c.table_name, c.ordinal_position
-    `);
+    `, values);
+    if (target && !allColumnsResult.rows?.length) {
+      return { databaseType: 'kingbase', databaseName, version, tables: [] };
+    }
 
     // 批量获取所有表的主键信息
     const allPrimaryKeysResult = await this.pool!.query(`
@@ -196,8 +229,9 @@ export class KingbaseAdapter implements DbAdapter {
       JOIN pg_namespace n ON n.oid = t.relnamespace
       WHERE i.indisprimary
         AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+      ${filter('t.relname', 'n.nspname')}
       ORDER BY n.nspname, t.relname, a.attnum
-    `);
+    `, values);
 
     // 批量获取所有表的索引信息
     const allIndexesResult = await this.pool!.query(`
@@ -215,8 +249,9 @@ export class KingbaseAdapter implements DbAdapter {
       WHERE t.relkind = 'r'
         AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
         AND NOT ix.indisprimary
+      ${filter('t.relname', 'n.nspname')}
       ORDER BY n.nspname, t.relname, i.relname, a.attnum
-    `);
+    `, values);
 
     // 批量获取所有表的行数估算和表注释
     const allStatsResult = await this.pool!.query(`
@@ -229,7 +264,7 @@ export class KingbaseAdapter implements DbAdapter {
       JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE c.relkind = 'r'
         AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-    `);
+        ${filter('c.relname', 'n.nspname')}`, values);
 
     // 批量获取所有外键信息
     let allForeignKeys: any[] = [];
@@ -267,8 +302,9 @@ export class KingbaseAdapter implements DbAdapter {
         JOIN pg_attribute ra ON ra.attrelid = rt.oid AND ra.attnum = c.confkey[array_position(c.conkey, a.attnum)]
         WHERE c.contype = 'f'
           AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+        ${filter('t.relname', 'n.nspname')}
         ORDER BY n.nspname, t.relname, c.conname, array_position(c.conkey, a.attnum)
-      `);
+      `, values);
       allForeignKeys = allForeignKeysResult.rows;
     } catch (error) {
       // 外键查询失败时忽略，返回空数组

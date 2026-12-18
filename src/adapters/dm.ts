@@ -11,6 +11,7 @@
 
 import type {
   DbAdapter,
+  TableTarget,
   QueryResult,
   SchemaInfo,
   TableInfo,
@@ -234,6 +235,19 @@ export class DMAdapter implements DbAdapter {
     }
   }
 
+  async listTables(): Promise<string[]> {
+    const { rows } = await this.executeQuery(`
+      SELECT DISTINCT OWNER, TABLE_NAME, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+      FROM ALL_TAB_COLUMNS
+      WHERE OWNER NOT IN ('SYS', 'SYSTEM', 'SYSAUDITOR', 'SYSSSO', 'SYSDBA', 'CTISYS')
+      ORDER BY OWNER, TABLE_NAME
+    `);
+    return rows.map(row => this.makeTableKey(
+      String(this.getValueByIndex(row, 0)), String(this.getValueByIndex(row, 1)),
+      String(this.getValueByIndex(row, 2) || this.config.user || '')
+    ).toLowerCase());
+  }
+
   /**
    * 获取数据库结构信息（批量查询优化版本）
    *
@@ -246,12 +260,22 @@ export class DMAdapter implements DbAdapter {
    * 因此需要按索引位置访问数据。
    */
   async getSchema(): Promise<SchemaInfo> {
+    return this.loadMetadata();
+  }
+
+  async getTableMetadata(target: TableTarget): Promise<TableInfo[]> {
+    // 先按目录原值精确匹配，只有未命中时才对名称做大小写转换。
+    const { tables } = await this.loadMetadata(target);
+    return tables.length ? tables : (await this.loadMetadata(target, true)).tables;
+  }
+
+  private async loadMetadata(target?: TableTarget, relaxed = false): Promise<SchemaInfo> {
     if (!this.connection) {
       throw new Error('数据库未连接');
     }
 
     try {
-      return await this.withRetry(() => this._getSchemaImpl());
+      return await this.withRetry(() => this._getSchemaImpl(target, relaxed));
     } catch (error) {
       throw new Error(
         `获取数据库结构失败: ${error instanceof Error ? error.message : String(error)}`
@@ -259,7 +283,7 @@ export class DMAdapter implements DbAdapter {
     }
   }
 
-  private async _getSchemaImpl(): Promise<SchemaInfo> {
+  private async _getSchemaImpl(target?: TableTarget, relaxed = false): Promise<SchemaInfo> {
       // 获取达梦数据库版本
       const versionResult = await this.connection.execute(
         `SELECT BANNER FROM V$VERSION WHERE ROWNUM = 1`,
@@ -288,6 +312,14 @@ export class DMAdapter implements DbAdapter {
       const schemaName = (currentSchema || currentUser || this.config.user || '').toUpperCase();
       const databaseName = schemaName || 'unknown';
 
+      const owner = target?.schema?.toUpperCase() ?? (relaxed ? undefined : schemaName);
+      const values = target ? [target.name.toUpperCase()] : [];
+      if (target && owner) values.push(owner);
+      const column = (key: string) => relaxed ? `UPPER(${key})` : key;
+      const filter = (name: string, schema: string) => target
+        ? `AND ${column(name)} = ?` + (owner ? ` AND ${column(schema)} = ?` : '')
+        : '';
+
       // 获取所有表的列信息
       // 列顺序: 0=OWNER, 1=TABLE_NAME, 2=COLUMN_NAME, 3=DATA_TYPE, 4=DATA_LENGTH,
       //        5=DATA_PRECISION, 6=DATA_SCALE, 7=NULLABLE, 8=DATA_DEFAULT, 9=COLUMN_ID
@@ -296,9 +328,11 @@ export class DMAdapter implements DbAdapter {
                 DATA_SCALE, NULLABLE, DATA_DEFAULT, COLUMN_ID
          FROM ALL_TAB_COLUMNS
          WHERE OWNER NOT IN ('SYS', 'SYSTEM', 'SYSAUDITOR', 'SYSSSO', 'SYSDBA', 'CTISYS')
-         ORDER BY OWNER, TABLE_NAME, COLUMN_ID`,
-        []
-      );
+         ${filter('TABLE_NAME', 'OWNER')}
+         ORDER BY OWNER, TABLE_NAME, COLUMN_ID`, values);
+      if (target && !allColumnsResult.rows?.length) {
+        return { databaseType: 'dm', databaseName, version, tables: [] };
+      }
 
       // 获取所有列注释
       // 列顺序: 0=OWNER, 1=TABLE_NAME, 2=COLUMN_NAME, 3=COMMENTS
@@ -306,9 +340,8 @@ export class DMAdapter implements DbAdapter {
         `SELECT OWNER, TABLE_NAME, COLUMN_NAME, COMMENTS
          FROM ALL_COL_COMMENTS
          WHERE OWNER NOT IN ('SYS', 'SYSTEM', 'SYSAUDITOR', 'SYSSSO', 'SYSDBA', 'CTISYS')
-           AND COMMENTS IS NOT NULL`,
-        []
-      );
+           AND COMMENTS IS NOT NULL
+           ${filter('TABLE_NAME', 'OWNER')}`, values);
 
       // 获取所有主键信息
       // 列顺序: 0=OWNER, 1=TABLE_NAME, 2=COLUMN_NAME, 3=POSITION
@@ -319,9 +352,8 @@ export class DMAdapter implements DbAdapter {
            ON cons.CONSTRAINT_NAME = cols.CONSTRAINT_NAME AND cons.OWNER = cols.OWNER
          WHERE cons.CONSTRAINT_TYPE = 'P'
            AND cons.OWNER NOT IN ('SYS', 'SYSTEM', 'SYSAUDITOR', 'SYSSSO', 'SYSDBA', 'CTISYS')
-         ORDER BY cons.OWNER, cons.TABLE_NAME, cols.POSITION`,
-        []
-      );
+         ${filter('cons.TABLE_NAME', 'cons.OWNER')}
+         ORDER BY cons.OWNER, cons.TABLE_NAME, cols.POSITION`, values);
 
       // 获取所有索引信息
       // 列顺序: 0=OWNER, 1=TABLE_NAME, 2=INDEX_NAME, 3=UNIQUENESS, 4=COLUMN_NAME, 5=COLUMN_POSITION
@@ -331,9 +363,8 @@ export class DMAdapter implements DbAdapter {
          JOIN ALL_IND_COLUMNS ic
            ON i.INDEX_NAME = ic.INDEX_NAME AND i.OWNER = ic.INDEX_OWNER
          WHERE i.OWNER NOT IN ('SYS', 'SYSTEM', 'SYSAUDITOR', 'SYSSSO', 'SYSDBA', 'CTISYS')
-         ORDER BY i.OWNER, i.TABLE_NAME, i.INDEX_NAME, ic.COLUMN_POSITION`,
-        []
-      );
+         ${filter('i.TABLE_NAME', 'i.OWNER')}
+         ORDER BY i.OWNER, i.TABLE_NAME, i.INDEX_NAME, ic.COLUMN_POSITION`, values);
 
       // 获取所有表的行数估算和表注释
       // 列顺序: 0=OWNER, 1=TABLE_NAME, 2=NUM_ROWS, 3=TABLE_COMMENT
@@ -341,9 +372,8 @@ export class DMAdapter implements DbAdapter {
         `SELECT t.OWNER, t.TABLE_NAME, t.NUM_ROWS, c.COMMENTS AS TABLE_COMMENT
          FROM ALL_TABLES t
          LEFT JOIN ALL_TAB_COMMENTS c ON t.TABLE_NAME = c.TABLE_NAME AND t.OWNER = c.OWNER
-         WHERE t.OWNER NOT IN ('SYS', 'SYSTEM', 'SYSAUDITOR', 'SYSSSO', 'SYSDBA', 'CTISYS')`,
-        []
-      );
+         WHERE t.OWNER NOT IN ('SYS', 'SYSTEM', 'SYSAUDITOR', 'SYSSSO', 'SYSDBA', 'CTISYS')
+           ${filter('t.TABLE_NAME', 't.OWNER')}`, values);
 
       // 获取所有外键信息
       // 列顺序: 0=OWNER, 1=TABLE_NAME, 2=CONSTRAINT_NAME, 3=COLUMN_NAME, 4=REFERENCED_TABLE,
@@ -367,9 +397,8 @@ export class DMAdapter implements DbAdapter {
           JOIN ALL_CONS_COLUMNS rcc ON rc.CONSTRAINT_NAME = rcc.CONSTRAINT_NAME AND rc.OWNER = rcc.OWNER AND cc.POSITION = rcc.POSITION
           WHERE c.CONSTRAINT_TYPE = 'R'
             AND c.OWNER NOT IN ('SYS', 'SYSTEM', 'SYSAUDITOR', 'SYSSSO', 'SYSDBA', 'CTISYS')
-          ORDER BY c.OWNER, c.TABLE_NAME, c.CONSTRAINT_NAME, cc.POSITION`,
-          []
-        );
+          ${filter('c.TABLE_NAME', 'c.OWNER')}
+          ORDER BY c.OWNER, c.TABLE_NAME, c.CONSTRAINT_NAME, cc.POSITION`, values);
         allForeignKeys = allForeignKeysResult.rows || [];
       } catch (error) {
         // 外键查询失败时忽略，返回空数组

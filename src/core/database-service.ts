@@ -59,6 +59,10 @@ export class DatabaseService {
   // Schema 缓存相关
   private schemaCache: SchemaInfo | null = null;
   private schemaCacheTime: number = 0;
+  private tableNames?: { names: string[]; time: number };
+  private pendingTables?: Promise<string[]>;
+  private readonly tableCache = new Map<string, { table: TableInfo; time: number }>();
+  private cacheGeneration = 0;
   private cacheConfig: SchemaCacheConfig;
   private cacheHitCount: number = 0;
   private cacheMissCount: number = 0;
@@ -119,6 +123,7 @@ export class DatabaseService {
     console.error(`🔄 正在获取数据库 Schema${forceRefresh ? ' (强制刷新)' : this.schemaCache ? ' (缓存已过期)' : ' (首次加载)'}...`);
 
     const startTime = Date.now();
+    const generation = this.cacheGeneration;
     const schema = await this.adapter.getSchema();
     const elapsed = Date.now() - startTime;
 
@@ -126,9 +131,13 @@ export class DatabaseService {
     const enhancedSchema = this.enhanceSchema(schema);
 
     // 更新缓存
-    if (this.cacheConfig.enabled) {
+    if (this.cacheConfig.enabled && generation === this.cacheGeneration) {
+      this.tableCache.clear();
+      this.cacheGeneration++;
       this.schemaCache = enhancedSchema;
-      this.schemaCacheTime = now;
+      this.schemaCacheTime = Date.now();
+      this.tableNames = { names: enhancedSchema.tables.map(t => t.name), time: this.schemaCacheTime };
+      this.pendingTables = undefined;
 
       // 统计增强信息
       const explicitRelCount = schema.relationships?.length || 0;
@@ -172,43 +181,51 @@ export class DatabaseService {
    * @param forceRefresh - 是否强制刷新缓存
    */
   async getTableInfo(tableName: string, forceRefresh: boolean = false): Promise<TableInfo> {
-    const schema = await this.getSchema(forceRefresh);
+    if (!tableName?.trim()) throw new Error('请指定表名');
+    if (forceRefresh) this.clearSchemaCache();
+    const dot = tableName.indexOf('.');
+    const schema = dot < 0 ? undefined : tableName.slice(0, dot);
+    const name = tableName.slice(dot + 1);
+    if (!name || schema === '') throw new Error('表名格式无效');
 
-    // 1. 精确匹配 name 字段（已包含 schema 前缀）
-    let table = schema.tables.find(t =>
-      t.name === tableName ||
-      t.name.toLowerCase() === tableName.toLowerCase()
-    );
-
-    // 2. 如果没找到且包含点号，尝试用 schema + 表名组合匹配
-    if (!table && tableName.includes('.')) {
-      const dotIndex = tableName.indexOf('.');
-      const schemaName = tableName.substring(0, dotIndex);
-      const tblName = tableName.substring(dotIndex + 1);
-      table = schema.tables.find(t =>
-        t.schema?.toLowerCase() === schemaName.toLowerCase() &&
-        (t.name === tblName || t.name.toLowerCase() === tblName.toLowerCase() ||
-         t.name.toLowerCase() === tableName.toLowerCase())
-      );
+    const { enabled, ttl } = this.cacheConfig;
+    const now = Date.now();
+    if (enabled && this.schemaCache && now - this.schemaCacheTime < ttl) {
+      return this.findTable(this.schemaCache.tables, tableName, name, schema);
     }
-
-    // 3. 如果还没找到，尝试只匹配表名部分（不含 schema 前缀）
-    if (!table) {
-      const baseName = tableName.includes('.') ? tableName.substring(tableName.indexOf('.') + 1) : tableName;
-      const matches = schema.tables.filter(t => {
-        const tBaseName = t.name.includes('.') ? t.name.substring(t.name.indexOf('.') + 1) : t.name;
-        return tBaseName.toLowerCase() === baseName.toLowerCase();
-      });
-      if (matches.length === 1) {
-        table = matches[0];
-      }
+    if (!this.adapter.getTableMetadata) {
+      return this.findTable((await this.getSchema(forceRefresh)).tables, tableName, name, schema);
     }
+    const cached = this.tableCache.get(tableName);
+    if (cached && now - cached.time < ttl) return cached.table;
 
-    if (!table) {
-      throw new Error(`表 "${tableName}" 不存在`);
+    const generation = this.cacheGeneration;
+    const candidates = await this.adapter.getTableMetadata({ name, schema });
+    const table = this.findTable(candidates, tableName, name, schema);
+    if (enabled && generation === this.cacheGeneration) {
+      this.tableCache.delete(tableName);
+      if (this.tableCache.size >= 128) this.tableCache.delete(this.tableCache.keys().next().value!);
+      this.tableCache.set(tableName, { table, time: Date.now() });
     }
-
     return table;
+  }
+
+  private findTable(tables: TableInfo[], requested: string, name: string, schema?: string): TableInfo {
+    const exact = tables.find(t => t.name === requested);
+    if (exact) return exact;
+    const matches = tables.filter(t => t.name.toLowerCase() === requested.toLowerCase());
+    if (matches.length === 1) return matches[0];
+
+    // 指定模式时不能回退到其他模式中的同名表。
+    const candidates = tables.filter(t => {
+      const owner = t.schema ?? (this.config.type === 'mysql' ? this.config.database : undefined);
+      if (schema && owner?.toLowerCase() !== schema.toLowerCase()) return false;
+      const base = t.name.slice(t.name.indexOf('.') + 1);
+      return base.toLowerCase() === name.toLowerCase();
+    });
+    if (candidates.length === 1) return candidates[0];
+    if (candidates.length > 1) throw new Error(`表名 "${requested}" 有歧义，请指定模式和准确的表名`);
+    throw new Error(`表 "${requested}" 不存在`);
   }
 
   /**
@@ -216,8 +233,24 @@ export class DatabaseService {
    * @param forceRefresh - 是否强制刷新缓存
    */
   async listTables(forceRefresh: boolean = false): Promise<string[]> {
-    const schema = await this.getSchema(forceRefresh);
-    return schema.tables.map(t => t.name);
+    if (!this.adapter.listTables) {
+      return (await this.getSchema(forceRefresh)).tables.map(t => t.name);
+    }
+    if (!this.cacheConfig.enabled) return this.adapter.listTables();
+    if (forceRefresh) this.clearSchemaCache();
+    if (this.tableNames && Date.now() - this.tableNames.time < this.cacheConfig.ttl) {
+      return [...this.tableNames.names];
+    }
+
+    // 同一连接的并发请求共享一次目录查询，已清除的请求不能覆盖新缓存。
+    const pending = this.pendingTables ??= this.adapter.listTables();
+    try {
+      const names = await pending;
+      if (this.pendingTables === pending) this.tableNames = { names, time: Date.now() };
+      return [...names];
+    } finally {
+      if (this.pendingTables === pending) this.pendingTables = undefined;
+    }
   }
 
   /**
@@ -237,8 +270,12 @@ export class DatabaseService {
    * 清除 Schema 缓存
    */
   clearSchemaCache(): void {
+    this.cacheGeneration++;
+    this.tableCache.clear();
     this.schemaCache = null;
     this.schemaCacheTime = 0;
+    this.tableNames = undefined;
+    this.pendingTables = undefined;
     console.error('🗑️ Schema 缓存已清除');
   }
 

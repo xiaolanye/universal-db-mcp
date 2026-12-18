@@ -3,6 +3,11 @@
  * 所有数据库实现都必须遵循此接口，确保统一的调用方式
  */
 
+export interface TableTarget {
+  name: string;
+  schema?: string;
+}
+
 export interface DbAdapter {
   /**
    * 连接到数据库
@@ -28,6 +33,12 @@ export interface DbAdapter {
    * @returns 数据库的表结构、索引等元数据
    */
   getSchema(): Promise<SchemaInfo>;
+
+  /** 只取表名，命名规则与 getSchema().tables 一致。 */
+  listTables?(): Promise<string[]>;
+
+  /** 只读取指定表的元数据。未限定模式时允许返回不同模式中的同名表。 */
+  getTableMetadata?(target: TableTarget): Promise<TableInfo[]>;
 
   /**
    * 检查查询是否为写操作

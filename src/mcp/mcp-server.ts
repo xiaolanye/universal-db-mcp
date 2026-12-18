@@ -77,11 +77,26 @@ export class DatabaseMCPServer {
             },
           },
           {
-            name: 'get_schema',
-            description: '获取数据库结构信息，包括所有 Schema 中用户可访问的表名、列名、数据类型、主键、索引等元数据。在执行查询前调用此工具可以帮助理解数据库结构。结果会被缓存以提高性能。',
+            name: 'list_tables',
+            description: '只列出可见表名（SHOW TABLES）。查看有哪些表时优先使用，跨模式名称保留原有前缀。',
             inputSchema: {
               type: 'object',
               properties: {
+                forceRefresh: { type: 'boolean', description: '跳过表名缓存，默认 false' },
+              },
+            },
+          },
+          {
+            name: 'get_schema',
+            description: '默认返回表名摘要。查看单表字段和索引请用 get_table_info；需要全库字段、索引、外键及关系时指定 detail="full"（数据量较大）。',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                detail: {
+                  type: 'string',
+                  enum: ['summary', 'full'],
+                  description: 'summary 返回表名摘要，full 返回原版完整结构。不支持快速列名的适配器默认返回完整结构。',
+                },
                 forceRefresh: {
                   type: 'boolean',
                   description: '是否强制刷新缓存（可选，默认 false）。设为 true 可获取最新的数据库结构。',
@@ -401,11 +416,23 @@ export class DatabaseMCPServer {
             };
           }
 
+          case 'list_tables': {
+            const tables = await this.databaseService.listTables(args?.forceRefresh === true);
+            return { content: [{ type: 'text', text: JSON.stringify({ tables }) }] };
+          }
+
           case 'get_schema': {
-            const { forceRefresh } = (args as { forceRefresh?: boolean }) || {};
-
-            console.error('📋 获取数据库结构...');
-
+            const forceRefresh = args?.forceRefresh === true;
+            const detail = args?.detail ?? (this.databaseService.getAdapter().listTables ? 'summary' : 'full');
+            if (detail === 'summary') {
+              const names = await this.databaseService.listTables(forceRefresh);
+              const summary = {
+                detail, databaseType: this.databaseService.getConfig().type,
+                tableCount: names.length, tables: names.map(name => ({ name })),
+              };
+              return { content: [{ type: 'text', text: JSON.stringify(summary) }] };
+            }
+            if (detail !== 'full') throw new Error('detail 仅支持 summary 或 full');
             const schema = await this.databaseService.getSchema(forceRefresh);
 
             // 添加缓存状态信息

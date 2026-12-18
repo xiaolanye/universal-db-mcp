@@ -9,6 +9,7 @@
 import mysql from 'mysql2/promise';
 import type {
   DbAdapter,
+  TableTarget,
   QueryResult,
   SchemaInfo,
   TableInfo,
@@ -145,6 +146,13 @@ export class MySQLAdapter implements DbAdapter {
     }
   }
 
+  async listTables(): Promise<string[]> {
+    const { rows } = await this.executeQuery(
+      'SELECT TABLE_NAME AS table_name FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME'
+    );
+    return rows.map(row => String(row.table_name));
+  }
+
   /**
    * 获取数据库结构信息（批量查询优化版本）
    *
@@ -152,12 +160,20 @@ export class MySQLAdapter implements DbAdapter {
    * 优化后：只需要 4 次查询获取所有表的信息
    */
   async getSchema(): Promise<SchemaInfo> {
+    return this.loadMetadata();
+  }
+
+  async getTableMetadata(target: TableTarget): Promise<TableInfo[]> {
+    return (await this.loadMetadata(target)).tables;
+  }
+
+  private async loadMetadata(target?: TableTarget): Promise<SchemaInfo> {
     if (!this.pool) {
       throw new Error('数据库未连接');
     }
 
     try {
-      return await this.withRetry(() => this._getSchemaImpl());
+      return await this.withRetry(() => this._getSchemaImpl(target));
     } catch (error) {
       throw new Error(
         `获取数据库结构失败: ${error instanceof Error ? error.message : String(error)}`
@@ -168,7 +184,7 @@ export class MySQLAdapter implements DbAdapter {
   /**
    * getSchema 内部实现
    */
-  private async _getSchemaImpl(): Promise<SchemaInfo> {
+  private async _getSchemaImpl(target?: TableTarget): Promise<SchemaInfo> {
     // 获取数据库版本
     const [versionRows] = await this.pool!.query('SELECT VERSION() as version');
     const version = (versionRows as any[])[0]?.version || 'unknown';
@@ -177,8 +193,11 @@ export class MySQLAdapter implements DbAdapter {
     const [dbRows] = await this.pool!.query('SELECT DATABASE() as db');
     const databaseName = (dbRows as any[])[0]?.db || this.config.database || 'unknown';
 
+    const values = target ? [target.name] : [];
+    const filter = target ? 'AND LOWER(TABLE_NAME) = LOWER(?)' : '';
+
     // 批量获取所有表的列信息
-    const [allColumns] = await this.pool!.query(`
+    const [allColumns] = await this.pool!.execute(`
       SELECT
         TABLE_NAME,
         COLUMN_NAME,
@@ -190,11 +209,12 @@ export class MySQLAdapter implements DbAdapter {
         ORDINAL_POSITION
       FROM INFORMATION_SCHEMA.COLUMNS
       WHERE TABLE_SCHEMA = DATABASE()
+      ${filter}
       ORDER BY TABLE_NAME, ORDINAL_POSITION
-    `) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
+    `, values) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
 
     // 批量获取所有表的索引信息
-    const [allIndexes] = await this.pool!.query(`
+    const [allIndexes] = await this.pool!.execute(`
       SELECT
         TABLE_NAME,
         INDEX_NAME,
@@ -203,11 +223,12 @@ export class MySQLAdapter implements DbAdapter {
         SEQ_IN_INDEX
       FROM INFORMATION_SCHEMA.STATISTICS
       WHERE TABLE_SCHEMA = DATABASE()
+      ${filter}
       ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX
-    `) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
+    `, values) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
 
     // 批量获取所有表的行数估算
-    const [allStats] = await this.pool!.query(`
+    const [allStats] = await this.pool!.execute(`
       SELECT
         TABLE_NAME,
         TABLE_ROWS,
@@ -215,12 +236,12 @@ export class MySQLAdapter implements DbAdapter {
       FROM INFORMATION_SCHEMA.TABLES
       WHERE TABLE_SCHEMA = DATABASE()
         AND TABLE_TYPE = 'BASE TABLE'
-    `) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
+        ${filter}`, values) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
 
     // 批量获取所有外键信息
     let allForeignKeys: mysql.RowDataPacket[] = [];
     try {
-      const [fkRows] = await this.pool!.query(`
+      const [fkRows] = await this.pool!.execute(`
         SELECT
           kcu.TABLE_NAME,
           kcu.CONSTRAINT_NAME,
@@ -236,8 +257,9 @@ export class MySQLAdapter implements DbAdapter {
           AND kcu.TABLE_SCHEMA = rc.CONSTRAINT_SCHEMA
         WHERE kcu.TABLE_SCHEMA = DATABASE()
           AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
+        ${target ? 'AND LOWER(kcu.TABLE_NAME) = LOWER(?)' : ''}
         ORDER BY kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION
-      `) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
+      `, values) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
       allForeignKeys = fkRows;
     } catch (error) {
       // 外键查询失败时忽略，返回空数组

@@ -9,6 +9,7 @@
 import oracledb from 'oracledb';
 import type {
   DbAdapter,
+  TableTarget,
   QueryResult,
   SchemaInfo,
   TableInfo,
@@ -169,16 +170,52 @@ export class OracleAdapter implements DbAdapter {
     }
   }
 
+  async listTables(): Promise<string[]> {
+    if (!this.pool) throw new Error('数据库未连接');
+    return this.withRetry(() => this.withConnection(async connection => {
+      // 与完整结构共用列目录，保留可见视图。单独读取 USER，避免逐行计算。
+      const user = await connection.execute<{ LOGIN_USER: string }>('SELECT USER AS LOGIN_USER FROM DUAL');
+      const currentUser = user.rows?.[0]?.LOGIN_USER;
+      if (!currentUser) throw new Error('无法识别 Oracle 登录用户');
+      const result = await connection.execute<{ OWNER: string; TABLE_NAME: string }>(
+        `SELECT OWNER, TABLE_NAME
+         FROM ALL_TAB_COLUMNS
+         WHERE OWNER NOT IN (
+           'SYS', 'SYSTEM', 'DBSNMP', 'APPQOSSYS', 'DBSFWUSER',
+           'OUTLN', 'GSMADMIN_INTERNAL', 'GGSYS', 'XDB', 'WMSYS',
+           'MDSYS', 'ORDDATA', 'CTXSYS', 'ORDSYS', 'OLAPSYS',
+           'LBACSYS', 'DVSYS', 'AUDSYS', 'OJVMSYS', 'REMOTE_SCHEDULER_AGENT'
+         )
+         GROUP BY OWNER, TABLE_NAME
+         ORDER BY TABLE_NAME, OWNER`,
+        [], { fetchArraySize: 1000, prefetchRows: 1000 }
+      );
+      return (result.rows ?? []).map(row =>
+        this.makeTableKey(row.OWNER, row.TABLE_NAME, currentUser).toLowerCase()
+      );
+    }));
+  }
+
   /**
    * 获取数据库结构信息（批量查询优化版本）
    */
   async getSchema(): Promise<SchemaInfo> {
+    return this.loadMetadata();
+  }
+
+  async getTableMetadata(target: TableTarget): Promise<TableInfo[]> {
+    // 先按目录原值精确匹配，只有未命中时才对名称做大小写转换。
+    const { tables } = await this.loadMetadata(target);
+    return tables.length ? tables : (await this.loadMetadata(target, true)).tables;
+  }
+
+  private async loadMetadata(target?: TableTarget, relaxed = false): Promise<SchemaInfo> {
     if (!this.pool) {
       throw new Error('数据库未连接');
     }
 
     try {
-      return await this.withRetry(() => this._getSchemaImpl());
+      return await this.withRetry(() => this._getSchemaImpl(target, relaxed));
     } catch (error) {
       throw new Error(
         `获取数据库结构失败: ${error instanceof Error ? error.message : String(error)}`
@@ -186,7 +223,7 @@ export class OracleAdapter implements DbAdapter {
     }
   }
 
-  private async _getSchemaImpl(): Promise<SchemaInfo> {
+  private async _getSchemaImpl(target?: TableTarget, relaxed = false): Promise<SchemaInfo> {
     return this.withConnection(async (connection) => {
       // 获取 Oracle 版本
       const versionResult = await connection.execute(
@@ -203,6 +240,14 @@ export class OracleAdapter implements DbAdapter {
         : 'unknown';
       const databaseName = currentUser;
 
+      const owner = target?.schema?.toUpperCase() ?? (relaxed ? undefined : currentUser);
+      const values = target ? [target.name.toUpperCase()] : [];
+      if (target && owner) values.push(owner);
+      const column = (key: string) => relaxed ? `UPPER(${key})` : key;
+      const filter = (name: string, schema: string) => target
+        ? `AND ${column(name)} = :1` + (owner ? ` AND ${column(schema)} = :2` : '')
+        : '';
+
       // 批量获取所有表的列信息
       const allColumnsResult = await connection.execute(
         `SELECT OWNER, TABLE_NAME, COLUMN_NAME, DATA_TYPE, DATA_LENGTH, DATA_PRECISION,
@@ -214,8 +259,11 @@ export class OracleAdapter implements DbAdapter {
            'MDSYS', 'ORDDATA', 'CTXSYS', 'ORDSYS', 'OLAPSYS',
            'LBACSYS', 'DVSYS', 'AUDSYS', 'OJVMSYS', 'REMOTE_SCHEDULER_AGENT'
          )
-         ORDER BY TABLE_NAME, COLUMN_ID`
-      );
+         ${filter('TABLE_NAME', 'OWNER')}
+         ORDER BY TABLE_NAME, COLUMN_ID`, values);
+      if (target && !allColumnsResult.rows?.length) {
+        return { databaseType: 'oracle', databaseName, version, tables: [] };
+      }
 
       // 批量获取所有列注释
       const allCommentsResult = await connection.execute(
@@ -227,25 +275,29 @@ export class OracleAdapter implements DbAdapter {
            'MDSYS', 'ORDDATA', 'CTXSYS', 'ORDSYS', 'OLAPSYS',
            'LBACSYS', 'DVSYS', 'AUDSYS', 'OJVMSYS', 'REMOTE_SCHEDULER_AGENT'
          )
-           AND COMMENTS IS NOT NULL`
-      );
+           AND COMMENTS IS NOT NULL
+           ${filter('TABLE_NAME', 'OWNER')}`, values);
 
       // 批量获取所有主键信息
-      const allPrimaryKeysResult = await connection.execute(
-        `SELECT cons.OWNER, cons.TABLE_NAME, cols.COLUMN_NAME, cols.POSITION
+      const constraints = await connection.execute<{ CONSTRAINT_TYPE: string }>(
+        `SELECT cons.OWNER, cons.TABLE_NAME, cols.COLUMN_NAME, cols.POSITION, cons.CONSTRAINT_TYPE
          FROM ALL_CONSTRAINTS cons
          JOIN ALL_CONS_COLUMNS cols
            ON cons.CONSTRAINT_NAME = cols.CONSTRAINT_NAME
            AND cons.OWNER = cols.OWNER
-         WHERE cons.CONSTRAINT_TYPE = 'P'
+         WHERE cons.CONSTRAINT_TYPE ${target ? "IN ('P', 'R')" : "= 'P'"}
            AND cons.OWNER NOT IN (
              'SYS', 'SYSTEM', 'DBSNMP', 'APPQOSSYS', 'DBSFWUSER',
              'OUTLN', 'GSMADMIN_INTERNAL', 'GGSYS', 'XDB', 'WMSYS',
              'MDSYS', 'ORDDATA', 'CTXSYS', 'ORDSYS', 'OLAPSYS',
              'LBACSYS', 'DVSYS', 'AUDSYS', 'OJVMSYS', 'REMOTE_SCHEDULER_AGENT'
            )
-         ORDER BY cons.TABLE_NAME, cols.POSITION`
-      );
+         ${filter('cons.TABLE_NAME', 'cons.OWNER')}
+         ORDER BY cons.TABLE_NAME, cols.POSITION`, values);
+
+      // 单表检查时复用主键查询判断是否存在外键，避免无外键时关联四个字典视图。
+      const primaryKeys = constraints.rows?.filter(row => row.CONSTRAINT_TYPE === 'P') ?? [];
+      const needsForeignKeys = !target || constraints.rows?.some(row => row.CONSTRAINT_TYPE === 'R');
 
       // 批量获取所有索引信息
       const allIndexesResult = await connection.execute(
@@ -261,8 +313,8 @@ export class OracleAdapter implements DbAdapter {
            'LBACSYS', 'DVSYS', 'AUDSYS', 'OJVMSYS', 'REMOTE_SCHEDULER_AGENT'
          )
            AND i.INDEX_TYPE != 'LOB'
-         ORDER BY i.TABLE_NAME, i.INDEX_NAME, ic.COLUMN_POSITION`
-      );
+         ${filter('i.TABLE_NAME', 'i.TABLE_OWNER')}
+         ORDER BY i.TABLE_NAME, i.INDEX_NAME, ic.COLUMN_POSITION`, values);
 
       // 批量获取所有表的行数估算和表注释
       const allStatsResult = await connection.execute(
@@ -275,14 +327,16 @@ export class OracleAdapter implements DbAdapter {
            'MDSYS', 'ORDDATA', 'CTXSYS', 'ORDSYS', 'OLAPSYS',
            'LBACSYS', 'DVSYS', 'AUDSYS', 'OJVMSYS', 'REMOTE_SCHEDULER_AGENT'
          )
-           AND t.TEMPORARY = 'N'`
-      );
+           AND t.TEMPORARY = 'N'
+           ${filter('t.TABLE_NAME', 't.OWNER')}`, values);
 
       // 批量获取所有外键信息
       let allForeignKeys: any[] = [];
-      try {
-        const allForeignKeysResult = await connection.execute(
-          `SELECT
+      if (needsForeignKeys) {
+        try {
+          // 避免 Oracle 展开并合并四个数据字典视图时产生代价过高的关联计划。
+          const allForeignKeysResult = await connection.execute(
+            `SELECT /*+ NO_MERGE(c) NO_MERGE(cc) NO_MERGE(rc) NO_MERGE(rcc) */
             c.OWNER,
             c.TABLE_NAME,
             c.CONSTRAINT_NAME,
@@ -303,12 +357,13 @@ export class OracleAdapter implements DbAdapter {
               'MDSYS', 'ORDDATA', 'CTXSYS', 'ORDSYS', 'OLAPSYS',
               'LBACSYS', 'DVSYS', 'AUDSYS', 'OJVMSYS', 'REMOTE_SCHEDULER_AGENT'
             )
-          ORDER BY c.TABLE_NAME, c.CONSTRAINT_NAME, cc.POSITION`
-        );
-        allForeignKeys = allForeignKeysResult.rows || [];
-      } catch (error) {
-        // 外键查询失败时忽略，返回空数组
-        console.error('获取外键信息失败，跳过:', error instanceof Error ? error.message : String(error));
+          ${filter('c.TABLE_NAME', 'c.OWNER')}
+          ORDER BY c.TABLE_NAME, c.CONSTRAINT_NAME, cc.POSITION`, values);
+          allForeignKeys = allForeignKeysResult.rows || [];
+        } catch (error) {
+          // 外键查询失败时忽略，返回空数组
+          console.error('获取外键信息失败，跳过:', error instanceof Error ? error.message : String(error));
+        }
       }
 
       return this.assembleSchema(
@@ -316,7 +371,7 @@ export class OracleAdapter implements DbAdapter {
         version,
         allColumnsResult.rows || [],
         allCommentsResult.rows || [],
-        allPrimaryKeysResult.rows || [],
+        primaryKeys,
         allIndexesResult.rows || [],
         allStatsResult.rows || [],
         allForeignKeys,
